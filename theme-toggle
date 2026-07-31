@@ -1,0 +1,264 @@
+#!/usr/bin/env fish
+
+# Theme Toggle Script
+# Switches between Gabriel (dark) and Gabriel Light across:
+# - Alacritty
+# - Ghostty
+# - Neovim
+# - Lazygit
+# - Git delta pager
+# - Hyprland
+# - tmux
+# - Claude Code
+
+set config_dir ~/.config
+set nvim_colorscheme "$config_dir/nvim/lua/gabriel/plugins/colorscheme.lua"
+set lazygit_config "$config_dir/lazygit/config.yml"
+set hyprland_config "$config_dir/hypr/hyprland.lua"
+set tmux_config "$config_dir/tmux/tmux.conf"
+set alacritty_config "$config_dir/alacritty/alacritty.toml"
+set ghostty_config "$config_dir/ghostty/config"
+
+# Gabriel accents (source: ~/.config/nvim/colors/gabriel.lua)
+set dark_active_border '#FFFFFF'   # hero white
+set dark_inactive_border '#7D8996' # grays.com
+set dark_options_text '#6F8FA6'    # foreground.blue
+set dark_selected_bg '#2D4A6E'     # grays.sel
+set dark_cherry_bg '#2D4A6E'
+set dark_cherry_fg '#B8A36A'       # foreground.yellow
+set dark_unstaged '#E03E3E'        # foreground.red
+set dark_default_fg '#AEB8C4'      # grays.fg
+set dark_searching '#B8A36A'       # foreground.yellow
+
+# Gabriel Light accents (source: ~/.config/nvim/colors/gabriel_light.lua)
+set light_active_border '#000000'   # hero black
+set light_inactive_border '#6B7683' # grays.com
+set light_options_text '#4C6B80'    # foreground.blue
+set light_selected_bg '#C5D9F1'     # grays.sel
+set light_cherry_bg '#C5D9F1'
+set light_cherry_fg '#8A7136'       # foreground.yellow
+set light_unstaged '#C22F2F'        # foreground.red
+set light_default_fg '#414B55'      # grays.fg
+set light_searching '#8A7136'       # foreground.yellow
+
+# Hyprland background colors (bg, hex no prefix)
+set dark_hypr_bg '17191C'
+set light_hypr_bg 'F2F4F6'
+
+# Claude Code settings
+set claude_settings ~/.claude/settings.json
+
+function get_current_theme
+    # The imported theme toml in alacritty.toml is the source of truth.
+    if grep -q 'alacritty/gabriel_light\.toml' $alacritty_config
+        echo light
+    else
+        echo dark
+    end
+end
+
+function set_nvim_colorscheme -a colorscheme
+    sed -i "s/vim.cmd.colorscheme(\"[^\"]*\")/vim.cmd.colorscheme(\"$colorscheme\")/" $nvim_colorscheme
+    echo "Neovim: $colorscheme"
+end
+
+function set_lazygit_theme -a mode
+    if test "$mode" = "dark"
+        sed -i "/activeBorderColor:/{n;s/- '[^']*'/- '$dark_active_border'/}" $lazygit_config
+        sed -i "/inactiveBorderColor:/{n;s/- '[^']*'/- '$dark_inactive_border'/}" $lazygit_config
+        sed -i "/optionsTextColor:/{n;s/- '[^']*'/- '$dark_options_text'/}" $lazygit_config
+        sed -i "/selectedLineBgColor:/{n;s/- '[^']*'/- '$dark_selected_bg'/}" $lazygit_config
+        sed -i "/cherryPickedCommitBgColor:/{n;s/- '[^']*'/- '$dark_cherry_bg'/}" $lazygit_config
+        sed -i "/cherryPickedCommitFgColor:/{n;s/- '[^']*'/- '$dark_cherry_fg'/}" $lazygit_config
+        sed -i "/unstagedChangesColor:/{n;s/- '[^']*'/- '$dark_unstaged'/}" $lazygit_config
+        sed -i "/defaultFgColor:/{n;s/- '[^']*'/- '$dark_default_fg'/}" $lazygit_config
+        sed -i "/searchingActiveBorderColor:/{n;s/- '[^']*'/- '$dark_searching'/}" $lazygit_config
+        echo "Lazygit: gabriel"
+    else
+        sed -i "/activeBorderColor:/{n;s/- '[^']*'/- '$light_active_border'/}" $lazygit_config
+        sed -i "/inactiveBorderColor:/{n;s/- '[^']*'/- '$light_inactive_border'/}" $lazygit_config
+        sed -i "/optionsTextColor:/{n;s/- '[^']*'/- '$light_options_text'/}" $lazygit_config
+        sed -i "/selectedLineBgColor:/{n;s/- '[^']*'/- '$light_selected_bg'/}" $lazygit_config
+        sed -i "/cherryPickedCommitBgColor:/{n;s/- '[^']*'/- '$light_cherry_bg'/}" $lazygit_config
+        sed -i "/cherryPickedCommitFgColor:/{n;s/- '[^']*'/- '$light_cherry_fg'/}" $lazygit_config
+        sed -i "/unstagedChangesColor:/{n;s/- '[^']*'/- '$light_unstaged'/}" $lazygit_config
+        sed -i "/defaultFgColor:/{n;s/- '[^']*'/- '$light_default_fg'/}" $lazygit_config
+        sed -i "/searchingActiveBorderColor:/{n;s/- '[^']*'/- '$light_searching'/}" $lazygit_config
+        echo "Lazygit: gabriel-light"
+    end
+end
+
+function set_git_delta -a mode
+    if test "$mode" = "dark"
+        git config --global delta.features "gabriel"
+        echo "Delta: gabriel"
+    else
+        git config --global delta.features "gabriel-light"
+        echo "Delta: gabriel-light"
+    end
+end
+
+function set_hyprland_theme -a mode
+    if test "$mode" = "dark"
+        sed -i "s/background_color\\([[:space:]]*\\)= 0x[0-9A-Fa-f]\\+/background_color\\1= 0x$dark_hypr_bg/" $hyprland_config
+        hyprctl reload 2>/dev/null
+        echo "Hyprland: dark"
+    else
+        sed -i "s/background_color\\([[:space:]]*\\)= 0x[0-9A-Fa-f]\\+/background_color\\1= 0x$light_hypr_bg/" $hyprland_config
+        hyprctl reload 2>/dev/null
+        echo "Hyprland: light"
+    end
+end
+
+function set_claude_theme -a mode
+    test -f $claude_settings; or return
+    set -l theme_value (test "$mode" = "dark"; and echo "dark"; or echo "light")
+    set -l tmp (mktemp)
+    if jq --arg t $theme_value '.theme = $t' $claude_settings >$tmp
+        mv $tmp $claude_settings
+        echo "Claude Code: $theme_value"
+    else
+        rm -f $tmp
+        echo "Claude Code: failed to update (invalid JSON?)" >&2
+    end
+end
+
+function set_tmux_theme -a mode
+    test -f $tmux_config; or return
+
+    if test "$mode" = "dark"
+        # Gabriel — from nvim/colors/gabriel.lua
+        set bg '#17191C'; set float '#111316'; set ui '#252A30'; set sel '#2D4A6E'
+        set muted '#59636E'; set com '#7D8996'; set dimmer '#C8D0D8'; set fg '#AEB8C4'
+        set red '#E03E3E'; set yellow '#B8A36A'; set green '#4EBE4E'
+        set cyan '#5FC9E8'; set blue '#6F8FA6'; set magenta '#E06CB2'
+        set variant 'gabriel'; set hero '#FFFFFF'
+    else
+        # Gabriel Light — from nvim/colors/gabriel_light.lua
+        set bg '#F2F4F6'; set float '#FAFBFC'; set ui '#E2E6EA'; set sel '#C5D9F1'
+        set muted '#9AA5B0'; set com '#6B7683'; set dimmer '#2A323A'; set fg '#414B55'
+        set red '#C22F2F'; set yellow '#8A7136'; set green '#2E8B2E'
+        set cyan '#1787AD'; set blue '#4C6B80'; set magenta '#B23D87'
+        set variant 'gabriel_light'; set hero '#000000'
+    end
+
+    sed -i \
+        -e "s|@ad_bg      \"[^\"]*\"|@ad_bg      \"$bg\"|" \
+        -e "s|@ad_float   \"[^\"]*\"|@ad_float   \"$float\"|" \
+        -e "s|@ad_ui      \"[^\"]*\"|@ad_ui      \"$ui\"|" \
+        -e "s|@ad_sel     \"[^\"]*\"|@ad_sel     \"$sel\"|" \
+        -e "s|@ad_muted   \"[^\"]*\"|@ad_muted   \"$muted\"|" \
+        -e "s|@ad_com     \"[^\"]*\"|@ad_com     \"$com\"|" \
+        -e "s|@ad_dimmer  \"[^\"]*\"|@ad_dimmer  \"$dimmer\"|" \
+        -e "s|@ad_fg      \"[^\"]*\"|@ad_fg      \"$fg\"|" \
+        -e "s|@ad_red     \"[^\"]*\"|@ad_red     \"$red\"|" \
+        -e "s|@ad_yellow  \"[^\"]*\"|@ad_yellow  \"$yellow\"|" \
+        -e "s|@ad_green   \"[^\"]*\"|@ad_green   \"$green\"|" \
+        -e "s|@ad_cyan    \"[^\"]*\"|@ad_cyan    \"$cyan\"|" \
+        -e "s|@ad_blue    \"[^\"]*\"|@ad_blue    \"$blue\"|" \
+        -e "s|@ad_magenta \"[^\"]*\"|@ad_magenta \"$magenta\"|" \
+        -e "s|@ad_hero    \"[^\"]*\"|@ad_hero    \"$hero\"|" \
+        $tmux_config
+
+    # Push values to the running tmux server. tmux.conf uses `set -ogq`, whose
+    # -o flag prevents source-file from overwriting already-set options, so we
+    # set them directly. status-style / status-left / window-status-* use
+    # `set -gF` which resolves formats at parse time, so reapply them too.
+    if tmux info >/dev/null 2>&1
+        tmux set-option -g  @ad_bg      "$bg"
+        tmux set-option -g  @ad_float   "$float"
+        tmux set-option -g  @ad_ui      "$ui"
+        tmux set-option -g  @ad_sel     "$sel"
+        tmux set-option -g  @ad_muted   "$muted"
+        tmux set-option -g  @ad_com     "$com"
+        tmux set-option -g  @ad_dimmer  "$dimmer"
+        tmux set-option -g  @ad_fg      "$fg"
+        tmux set-option -g  @ad_red     "$red"
+        tmux set-option -g  @ad_yellow  "$yellow"
+        tmux set-option -g  @ad_green   "$green"
+        tmux set-option -g  @ad_cyan    "$cyan"
+        tmux set-option -g  @ad_blue    "$blue"
+        tmux set-option -g  @ad_magenta "$magenta"
+        tmux set-option -g  @ad_hero    "$hero"
+        tmux set-option -g status-style                "bg=#{@ad_float},fg=#{@ad_fg}"
+        tmux set-option -g window-status-style         "fg=#{@ad_com}"
+        tmux set-option -g window-status-current-style "fg=#{@ad_hero},bold"
+        tmux set-option -g status-left "#[fg=#{@ad_bg},bg=#{@ad_hero},bold] #S #[fg=#{@ad_hero},bg=#{@ad_float}]  "
+        tmux set-option -g status-right "#[fg=#{@ad_com}]\"#{=21:pane_title}\" %H:%M %d-%b-%y"
+        tmux refresh-client -S
+    end
+    echo "tmux: $variant"
+end
+
+function set_alacritty_theme -a theme
+    test -f $alacritty_config; or return
+    sed -i "s|alacritty/[a-zA-Z0-9_-]*\\.toml|alacritty/$theme.toml|" $alacritty_config
+    echo "Alacritty: $theme"
+end
+
+function set_ghostty_theme -a theme
+    test -f $ghostty_config; or return
+    sed -i "s/^theme = .*/theme = $theme/" $ghostty_config
+    echo "Ghostty: $theme"
+end
+
+function set_color_scheme -a mode
+    # xdg-desktop-portal-gtk publishes this via org.freedesktop.appearance,
+    # which Discord (Electron), Chromium, and Firefox read for prefers-color-scheme.
+    set -l scheme (test "$mode" = "dark"; and echo "prefer-dark"; or echo "prefer-light")
+    gsettings set org.gnome.desktop.interface color-scheme $scheme
+    echo "System color-scheme: $scheme"
+end
+
+function toggle_theme
+    set current (get_current_theme)
+
+    echo "Current theme: $current"
+    echo "---"
+
+    if test "$current" = "dark"
+        set_light
+    else
+        set_dark
+    end
+end
+
+function set_dark
+    set_alacritty_theme "gabriel"
+    set_ghostty_theme "gabriel"
+    set_nvim_colorscheme "gabriel"
+    set_lazygit_theme "dark"
+    set_git_delta "dark"
+    set_hyprland_theme "dark"
+    set_claude_theme "dark"
+    set_tmux_theme "dark"
+    set_color_scheme "dark"
+    echo "---"
+    echo "Set to DARK mode (gabriel)"
+end
+
+function set_light
+    set_alacritty_theme "gabriel_light"
+    set_ghostty_theme "gabriel_light"
+    set_nvim_colorscheme "gabriel_light"
+    set_lazygit_theme "light"
+    set_git_delta "light"
+    set_hyprland_theme "light"
+    set_claude_theme "light"
+    set_tmux_theme "light"
+    set_color_scheme "light"
+    echo "---"
+    echo "Set to LIGHT mode (gabriel_light)"
+end
+
+# Main
+switch $argv[1]
+    case dark
+        set_dark
+    case light
+        set_light
+    case status
+        echo "Current theme: "(get_current_theme)
+    case '*'
+        toggle_theme
+end
