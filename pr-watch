@@ -1,0 +1,350 @@
+#!/usr/bin/env bash
+#
+# pr-watch — poll required CI checks; notify on failure, merge when green + approved.
+#
+# Usage:
+#   pr-watch <pr-number>            (from inside a repo clone)
+#   pr-watch <pr-url>
+#   pr-watch --pnpm-lock <pr>...    (process dependency PRs in order)
+#
+# Env:
+#   PR_WATCH_INTERVAL   poll interval in seconds (default: 5)
+
+set -euo pipefail
+
+# tmux's automatic-rename names windows after the foreground process's argv[0],
+# which for a script is "bash". Re-exec once with argv[0] set to pr-watch so
+# tmux (and ps/top) show the right name, and revert on their own when we exit.
+if [ -z "${_PR_WATCH_REEXECED:-}" ]; then
+  _PR_WATCH_REEXECED=1 exec -a pr-watch "${BASH:-bash}" "$0" "$@"
+fi
+
+interval="${PR_WATCH_INTERVAL:-5}"
+queue_mode=false
+temp_clone=""
+
+log() {
+  printf '%s [pr-watch] %s\n' "$(date +%H:%M:%S)" "$*"
+}
+
+cleanup() {
+  if [ -n "$temp_clone" ] && [ -d "$temp_clone" ]; then
+    log "Removing temporary clone at $temp_clone"
+    rm -rf -- "$temp_clone"
+  fi
+}
+
+trap cleanup EXIT
+
+usage() {
+  echo "usage: pr-watch <pr-number | pr-url>" >&2
+  echo "       pr-watch --pnpm-lock <pr-number | pr-url>..." >&2
+  exit 1
+}
+
+if [ "${1:-}" = "--pnpm-lock" ]; then
+  queue_mode=true
+  shift
+  [ "$#" -gt 0 ] || usage
+else
+  [ "$#" -eq 1 ] || usage
+fi
+
+pr_refs=("$@")
+prs=()
+repo=""
+current_repo=""
+
+for pr_ref in "${pr_refs[@]}"; do
+  if [[ "$pr_ref" =~ ^https?://github\.com/([^/]+/[^/]+)/pull/([0-9]+) ]]; then
+    pr_repo="${BASH_REMATCH[1]}"
+    pr_number="${BASH_REMATCH[2]}"
+  elif [[ "$pr_ref" =~ ^[0-9]+$ ]]; then
+    if [ -z "$current_repo" ]; then
+      current_repo="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
+    fi
+    pr_repo="$current_repo"
+    pr_number="$pr_ref"
+  else
+    usage
+  fi
+
+  if [ -n "$repo" ] && [ "$repo" != "$pr_repo" ]; then
+    echo "pr-watch: every PR in a queue must belong to the same repository" >&2
+    exit 1
+  fi
+  repo="$pr_repo"
+  prs+=("$pr_number")
+done
+
+repo_flag=(-R "$repo")
+
+notify() {
+  local urgency="$1" title="$2" body="$3"
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send --urgency="$urgency" --app-name=pr-watch "$title" "$body" || true
+  fi
+  printf '\a%s: %s\n' "$title" "$body"
+}
+
+pick_merge_method() {
+  local prefs
+  prefs="$(gh repo view "$repo" --json squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed \
+    --jq '[if .squashMergeAllowed then "--squash" else empty end,
+           if .mergeCommitAllowed then "--merge" else empty end,
+           if .rebaseMergeAllowed then "--rebase" else empty end][0] // ""' 2>/dev/null)" || true
+  echo "${prefs:---squash}"
+}
+
+ensure_temp_clone() {
+  if [ -n "$temp_clone" ]; then
+    return
+  fi
+
+  temp_clone="$(mktemp -d "${TMPDIR:-/tmp}/pr-watch.XXXXXXXX")"
+  log "Created temporary directory at $temp_clone"
+  log "Cloning $repo into $temp_clone"
+  if ! gh repo clone "$repo" "$temp_clone"; then
+    notify critical "pr-watch: clone failed" "Could not clone $repo into $temp_clone."
+    return 1
+  fi
+  log "Temporary clone is ready"
+}
+
+repair_pr() {
+  local pr="$1" position="$2" total="$3"
+  local metadata state title base_ref head_ref expected_head fetched_head latest_head
+  local changed_path lockfile_conflicted=false
+  local -a conflicts generated_paths
+
+  metadata="$(gh pr view "$pr" "${repo_flag[@]}" \
+    --json state,title,baseRefName,headRefName,headRefOid,isCrossRepository)"
+  state="$(jq -r .state <<<"$metadata")"
+  title="$(jq -r .title <<<"$metadata")"
+
+  if [ "$state" != "OPEN" ]; then
+    log "Queue item $position/$total: PR #$pr is $state; no branch repair needed"
+    return
+  fi
+
+  if [ "$(jq -r .isCrossRepository <<<"$metadata")" = "true" ]; then
+    notify critical "PR #$pr cannot be repaired" "The pnpm-lock queue only writes to same-repository PR branches."
+    return 1
+  fi
+
+  base_ref="$(jq -r .baseRefName <<<"$metadata")"
+  head_ref="$(jq -r .headRefName <<<"$metadata")"
+  expected_head="$(jq -r .headRefOid <<<"$metadata")"
+
+  log "Queue item $position/$total: preparing PR #$pr ($title)"
+  log "PR #$pr branch update: $head_ref <- $base_ref"
+  ensure_temp_clone
+
+  log "Fetching $base_ref and $head_ref from origin"
+  if ! git -C "$temp_clone" fetch origin \
+    "+refs/heads/$base_ref:refs/remotes/origin/$base_ref" \
+    "+refs/heads/$head_ref:refs/remotes/origin/$head_ref"; then
+    notify critical "PR #$pr: fetch failed" "Could not fetch $base_ref and $head_ref."
+    return 1
+  fi
+
+  fetched_head="$(git -C "$temp_clone" rev-parse "refs/remotes/origin/$head_ref")"
+  latest_head="$(gh pr view "$pr" "${repo_flag[@]}" --json headRefOid --jq .headRefOid)"
+  if [ "$fetched_head" != "$expected_head" ] || [ "$fetched_head" != "$latest_head" ]; then
+    notify critical "PR #$pr changed during repair" "Expected $expected_head but fetched $fetched_head; refusing to overwrite the branch."
+    return 1
+  fi
+
+  log "Checking out $head_ref at $fetched_head"
+  git -C "$temp_clone" checkout --detach "refs/remotes/origin/$head_ref"
+
+  if git -C "$temp_clone" merge-base --is-ancestor "refs/remotes/origin/$base_ref" HEAD; then
+    log "PR #$pr already contains the latest $base_ref; no lockfile repair needed"
+    return
+  fi
+
+  log "Merging the latest $base_ref into $head_ref"
+  if git -C "$temp_clone" merge --no-commit --no-ff "refs/remotes/origin/$base_ref"; then
+    log "The base branch merged without file conflicts"
+  else
+    mapfile -t conflicts < <(git -C "$temp_clone" diff --name-only --diff-filter=U)
+    log "Merge conflict paths: ${conflicts[*]:-none}"
+    if [ "${#conflicts[@]}" -ne 1 ] || [ "${conflicts[0]:-}" != "pnpm-lock.yaml" ]; then
+      notify critical "PR #$pr has unsupported conflicts" "${conflicts[*]:-Git did not report a conflicted path.}"
+      return 1
+    fi
+
+    log "The only conflict is pnpm-lock.yaml; starting from the latest $base_ref lockfile"
+    lockfile_conflicted=true
+    git -C "$temp_clone" checkout --theirs -- pnpm-lock.yaml
+    git -C "$temp_clone" add pnpm-lock.yaml
+  fi
+
+  if [ "$lockfile_conflicted" = "true" ]; then
+    log "Running: pnpm install --lockfile-only --no-frozen-lockfile --ignore-scripts"
+    if ! (cd -- "$temp_clone" && pnpm install --lockfile-only --no-frozen-lockfile --ignore-scripts); then
+      notify critical "PR #$pr: pnpm install failed" "See terminal output. The temporary clone will now be removed."
+      return 1
+    fi
+
+    mapfile -t generated_paths < <(git -C "$temp_clone" diff --name-only)
+    for changed_path in "${generated_paths[@]}"; do
+      if [ "$changed_path" != "pnpm-lock.yaml" ]; then
+        log "pnpm unexpectedly changed $changed_path"
+        notify critical "PR #$pr: unexpected pnpm changes" "Expected only pnpm-lock.yaml, but pnpm also changed $changed_path."
+        return 1
+      fi
+    done
+
+    log "Staging the regenerated pnpm-lock.yaml"
+    git -C "$temp_clone" add pnpm-lock.yaml
+  else
+    log "No lockfile conflict was found; pnpm regeneration is not needed"
+  fi
+
+  latest_head="$(gh pr view "$pr" "${repo_flag[@]}" --json headRefOid --jq .headRefOid)"
+  if [ "$latest_head" != "$fetched_head" ]; then
+    notify critical "PR #$pr changed during repair" "The remote branch moved from $fetched_head to $latest_head; refusing to overwrite it."
+    return 1
+  fi
+
+  log "Committing the $base_ref merge and regenerated lockfile"
+  if ! git -C "$temp_clone" commit -m "Merge $base_ref into $head_ref"; then
+    notify critical "PR #$pr: commit failed" "Could not commit the repaired lockfile. See terminal."
+    return 1
+  fi
+
+  log "Pushing the repaired branch to origin/$head_ref"
+  if ! git -C "$temp_clone" fetch origin \
+    "+refs/heads/$head_ref:refs/remotes/origin/$head_ref"; then
+    notify critical "PR #$pr changed during repair" "The remote branch disappeared before it could be pushed."
+    return 1
+  fi
+  latest_head="$(git -C "$temp_clone" rev-parse "refs/remotes/origin/$head_ref")"
+  if [ "$latest_head" != "$fetched_head" ]; then
+    notify critical "PR #$pr changed during repair" "The remote branch moved from $fetched_head to $latest_head; refusing to overwrite it."
+    return 1
+  fi
+  if ! git -C "$temp_clone" push origin "HEAD:refs/heads/$head_ref"; then
+    notify critical "PR #$pr: push failed" "The branch may have changed remotely; no force push was attempted."
+    return 1
+  fi
+
+  log "PR #$pr branch repair pushed successfully"
+}
+
+watch_pr() {
+  local pr="$1" position="$2" total="$3"
+  local pr_title state_json state review merge_state checks_json failed pending method
+  local merge_requested=false
+
+  pr_title="$(gh pr view "$pr" "${repo_flag[@]}" --json title --jq .title)"
+  if [ "$queue_mode" = "true" ]; then
+    log "Queue item $position/$total: watching PR #$pr ($pr_title) every ${interval}s"
+  else
+    log "Watching PR #$pr ($pr_title) every ${interval}s"
+  fi
+
+  while true; do
+    state_json="$(gh pr view "$pr" "${repo_flag[@]}" --json state,reviewDecision,mergeStateStatus)"
+    state="$(jq -r .state <<<"$state_json")"
+    review="$(jq -r '.reviewDecision // ""' <<<"$state_json")"
+    merge_state="$(jq -r '.mergeStateStatus // "UNKNOWN"' <<<"$state_json")"
+
+    case "$state" in
+      MERGED)
+        log "PR #$pr is merged"
+        notify normal "PR #$pr merged" "$pr_title"
+        return
+        ;;
+      CLOSED)
+        log "PR #$pr was closed before it could merge"
+        notify critical "PR #$pr was closed" "$pr_title"
+        return 1
+        ;;
+    esac
+
+    # bucket is one of: pass, fail, pending, skipping, cancel
+    checks_json="$(gh pr checks "$pr" "${repo_flag[@]}" --required --json name,bucket 2>/dev/null || echo '[]')"
+    failed="$(jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")' <<<"$checks_json")"
+    pending="$(jq -r '[.[] | select(.bucket == "pending")] | length' <<<"$checks_json")"
+
+    if [ -n "$failed" ]; then
+      log "PR #$pr has failing required checks: $failed"
+      notify critical "PR #$pr: required checks failing" "$failed"
+      return 1
+    fi
+
+    if [ "$queue_mode" = "true" ] && { [ "$merge_state" = "DIRTY" ] || [ "$merge_state" = "BEHIND" ]; }; then
+      if [ "$merge_requested" = "true" ]; then
+        log "PR #$pr is no longer mergeable after its merge request was accepted"
+        merge_requested=false
+      fi
+      log "GitHub reports PR #$pr as $merge_state; repairing it against the latest base"
+      repair_pr "$pr" "$position" "$total"
+      log "Branch update finished; waiting ${interval}s for GitHub to refresh"
+      sleep "$interval"
+      continue
+    fi
+
+    if [ "$merge_requested" = "true" ]; then
+      log "GitHub accepted the merge request for PR #$pr; waiting for the PR to become MERGED"
+      sleep "$interval"
+      continue
+    fi
+
+    if [ "$merge_state" = "DIRTY" ]; then
+      log "PR #$pr has merge conflicts"
+      notify critical "PR #$pr has merge conflicts" "$pr_title"
+      return 1
+    fi
+
+    if [ "$pending" -gt 0 ]; then
+      log "PR #$pr has $pending required check(s) still pending"
+    elif [ "$review" != "APPROVED" ]; then
+      log "PR #$pr checks are green; waiting for approval (review: ${review:-none})"
+    elif [ "$merge_state" != "CLEAN" ] && [ "$merge_state" != "UNSTABLE" ] && [ "$merge_state" != "HAS_HOOKS" ]; then
+      # Queued CI jobs don't appear in `gh pr checks` yet, but GitHub reports
+      # the PR as BLOCKED until every branch-protection requirement is met.
+      log "PR #$pr checks and approval are green, but GitHub reports $merge_state; waiting"
+    else
+      method="$(pick_merge_method)"
+      log "PR #$pr is green, approved, and $merge_state; merging with $method"
+      if gh pr merge "$pr" "${repo_flag[@]}" "$method"; then
+        merge_requested=true
+        log "GitHub accepted the merge request for PR #$pr"
+      else
+        log "PR #$pr merge failed"
+        notify critical "PR #$pr: merge failed" "Checks and approval are green but 'gh pr merge $method' failed. See terminal."
+        return 1
+      fi
+    fi
+
+    sleep "$interval"
+  done
+}
+
+total="${#prs[@]}"
+if [ "$queue_mode" = "true" ]; then
+  printf -v queue_prs '#%s ' "${prs[@]}"
+  log "Starting pnpm-lock queue for $repo: ${queue_prs% }"
+fi
+
+for index in "${!prs[@]}"; do
+  pr="${prs[$index]}"
+  position=$((index + 1))
+
+  if [ "$queue_mode" = "true" ]; then
+    repair_pr "$pr" "$position" "$total"
+  fi
+
+  watch_pr "$pr" "$position" "$total"
+
+  if [ "$queue_mode" = "true" ] && [ "$position" -lt "$total" ]; then
+    log "Queue item $position/$total is complete; advancing to PR #${prs[$position]}"
+  fi
+done
+
+if [ "$queue_mode" = "true" ]; then
+  log "All $total queued PR(s) have merged"
+fi
